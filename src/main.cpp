@@ -85,6 +85,9 @@ static constexpr uint64_t kTimerWakeMicros = static_cast<uint64_t>(CROSSPLAY_TIM
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/DeviceReport.h"
+#if defined(BOARD_HAS_PSRAM) && !defined(SIMULATOR)
+#include "network/WolfsslPsramAllocators.h"
+#endif
 #include "nvs.h"
 #include "platform/UsbSerialJtagHandoff.h"
 #include "util/ButtonNavigator.h"
@@ -674,6 +677,10 @@ void setup() {
 #endif
 
   powerManager.begin();
+
+#if defined(BOARD_HAS_PSRAM) && !defined(SIMULATOR)
+  useWolfsslPsramAllocators();
+#endif
 
   const auto wakeupReason = gpio.getWakeupReason();
   // Sample the wake hold now — a click wake is released within milliseconds of
