@@ -22,6 +22,57 @@ constexpr int HTTP_TIMEOUT_MS = 60000;
 // Written after every request, and read by the UI right after a failure.
 int g_lastStatus = 0;
 
+// One line per downloadToFile(), so a slow or failed transfer on a device with
+// no serial attached can be read back from the card. Kept under 16 KB by
+// starting over once it grows past that.
+constexpr const char* DOWNLOAD_LOG_PATH = "/.crosspoint/download-log.txt";
+constexpr size_t DOWNLOAD_LOG_MAX_BYTES = 16 * 1024;
+
+struct DownloadStats {
+  unsigned long startMs = 0;
+  unsigned long lastWriteMs = 0;
+  unsigned long sdMs = 0;         // time inside file.write()
+  unsigned long maxGapMs = 0;     // longest wait for the next body chunk
+  unsigned long maxSdMs = 0;      // slowest single file.write()
+  unsigned long firstByteMs = 0;  // connect, TLS and headers
+  uint32_t writes = 0;
+  uint32_t rewinds = 0;
+  uint32_t minFreeHeap = UINT32_MAX;
+};
+
+void appendDownloadLog(const std::string& url, const DownloadStats& st, const size_t bytes, const int result) {
+  const unsigned long totalMs = millis() - st.startMs;
+  const unsigned long kbps = totalMs > 0 ? static_cast<unsigned long>(bytes / totalMs) : 0;  // bytes/ms == KB/s
+  // Host only: a path or query can carry a token.
+  std::string host = url;
+  const size_t schemeEnd = host.find("://");
+  if (schemeEnd != std::string::npos) host.erase(0, schemeEnd + 3);
+  const size_t pathStart = host.find('/');
+  if (pathStart != std::string::npos) host.erase(pathStart);
+  const size_t at = host.rfind('@');
+  if (at != std::string::npos) host.erase(0, at + 1);
+
+  char line[320];
+  snprintf(line, sizeof(line),
+           "t=%lus host=%s result=%d status=%d bytes=%u secs=%lu kbps=%lu first_byte_ms=%lu sd_ms=%lu max_sd_ms=%lu "
+           "max_gap_ms=%lu "
+           "writes=%u rewinds=%u min_heap=%u rssi=%d wifi=%d\n",
+           millis() / 1000, host.c_str(), result, g_lastStatus, static_cast<unsigned>(bytes), totalMs / 1000, kbps,
+           st.firstByteMs, st.sdMs, st.maxSdMs, st.maxGapMs, static_cast<unsigned>(st.writes),
+           static_cast<unsigned>(st.rewinds), static_cast<unsigned>(st.minFreeHeap), static_cast<int>(WiFi.RSSI()),
+           static_cast<int>(WiFi.status()));
+  LOG_INF("HTTP", "%s", line);
+
+  HalFile log;
+  if (Storage.openFileForRead("HTTP", DOWNLOAD_LOG_PATH, log)) {
+    const size_t size = log.size();
+    log.close();
+    if (size > DOWNLOAD_LOG_MAX_BYTES) Storage.remove(DOWNLOAD_LOG_PATH);
+  }
+  if (Storage.openFileForAppend("HTTP", DOWNLOAD_LOG_PATH, log))
+    log.write(reinterpret_cast<const uint8_t*>(line), strlen(line));
+}
+
 // How often the abort poll is allowed to pump input. SecureHttpClient calls the
 // abort callback in a tight loop, so pumping on every call would spend the wait
 // redrawing instead of waiting.
@@ -178,10 +229,29 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     return FILE_ERROR;
   }
 
+  DownloadStats stats;
+  stats.startMs = stats.lastWriteMs = millis();
   freeink::FetchSink sink;
-  sink.write = [&file](const uint8_t* data, size_t len) { return file.write(data, len) == len; };
+  sink.write = [&file, &stats](const uint8_t* data, size_t len) {
+    const unsigned long before = millis();
+    if (stats.writes == 0) {
+      stats.firstByteMs = before - stats.startMs;
+    } else if (before - stats.lastWriteMs > stats.maxGapMs) {
+      stats.maxGapMs = before - stats.lastWriteMs;
+    }
+    const bool ok = file.write(data, len) == len;
+    const unsigned long after = millis();
+    stats.sdMs += after - before;
+    if (after - before > stats.maxSdMs) stats.maxSdMs = after - before;
+    stats.lastWriteMs = after;
+    ++stats.writes;
+    const uint32_t heap = ESP.getFreeHeap();
+    if (heap < stats.minFreeHeap) stats.minFreeHeap = heap;
+    return ok;
+  };
   // Reopening for write truncates: the server restarted the body from byte 0.
-  sink.rewind = [&file, &partPath] {
+  sink.rewind = [&file, &partPath, &stats] {
+    ++stats.rewinds;
     file.close();
     return Storage.openFileForWrite("HTTP", partPath.c_str(), file);
   };
@@ -193,6 +263,7 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
   // Close before any remove() on the same path; DESTRUCTOR_CLOSES_FILE would
   // otherwise close only after the remove. A failed rewind leaves no open handle.
   if (file.isOpen()) file.close();
+  appendDownloadLog(url, stats, downloaded, static_cast<int>(result));
 
   if (result != OK) {
     Storage.remove(partPath.c_str());
